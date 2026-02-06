@@ -2,7 +2,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Deserialize, Serialize)]
-pub struct ClientID(u16);
+pub struct ClientID(pub u16);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Client {
@@ -26,7 +26,8 @@ impl Client {
 
     fn check_locked(&self, name: &str) -> anyhow::Result<()> {
         if self.locked {
-            anyhow::bail!("Account is locked, cannot process {name}")
+            let id = self.id.0;
+            anyhow::bail!("Account {id} is locked, cannot process {name}")
         }
 
         Ok(())
@@ -45,7 +46,7 @@ impl Client {
         self.check_locked("withdrawal")?;
 
         if self.available < amount {
-            anyhow::bail!("Insufficient funds for withdrawal")
+            anyhow::bail!("Can't withdrawal: {} (aval) < {}", self.available, amount)
         }
 
         self.available -= amount;
@@ -58,7 +59,7 @@ impl Client {
         self.check_locked("dispute")?;
 
         if self.available < amount {
-            anyhow::bail!("Insufficient available funds for dispute")
+            anyhow::bail!("Can't dispute: {} (aval) < {}", self.available, amount)
         }
 
         self.available -= amount;
@@ -71,7 +72,7 @@ impl Client {
         self.check_locked("resolve")?;
 
         if self.held < amount {
-            anyhow::bail!("Insufficient held funds for resolve")
+            anyhow::bail!("Can't resolve: {} (held) < {}", self.held, amount)
         }
 
         self.held -= amount;
@@ -84,7 +85,7 @@ impl Client {
         self.check_locked("chargeback")?;
 
         if self.held < amount {
-            anyhow::bail!("Insufficient held funds for chargeback")
+            anyhow::bail!("Can't chargeback: {} (held) < {}", self.held, amount)
         }
 
         self.held -= amount;
