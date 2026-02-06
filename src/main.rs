@@ -7,5 +7,6 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("Usage: cargo run -- <csv_file>")
     }
 
-    ledger::engine::Engine::run(&args[1])
+    let mut engine = ledger::engine::Engine::new();
+    engine.run(&args[1])
 }
