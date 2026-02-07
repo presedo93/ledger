@@ -43,17 +43,29 @@ impl Engine {
 
         match tx.tp {
             TxType::Deposit => {
+                Self::check_duplicate_tx_id(&self.txs, &tx)?;
+
                 let amount = tx.amount()?;
                 client.deposit(amount)?;
             }
             TxType::Withdrawal => {
+                Self::check_duplicate_tx_id(&self.txs, &tx)?;
+
                 let amount = tx.amount()?;
                 client.withdrawal(amount)?;
             }
             TxType::Dispute => {
                 let parent_tx = self.txs.get(&tx.id).ok_or_else(|| {
-                    anyhow::anyhow!("Transaction {:?} not found for resolve", tx.id)
+                    anyhow::anyhow!("Transaction {:?} not found for dispute", tx.id)
                 })?;
+
+                Self::check_tx_ownership(&tx, parent_tx, "dispute")?;
+
+                anyhow::ensure!(
+                    matches!(parent_tx.tp, TxType::Deposit),
+                    "Only deposit transactions can be disputed, got {:?}",
+                    parent_tx.tp
+                );
 
                 if self.issues.contains_key(&parent_tx.id) {
                     anyhow::bail!("Transaction {:?} is already disputed", parent_tx.id)
@@ -68,6 +80,8 @@ impl Engine {
                     anyhow::anyhow!("Transaction {:?} not found for resolve", tx.id)
                 })?;
 
+                Self::check_tx_ownership(&tx, parent_tx, "resolve")?;
+
                 let issue = self.issues.get_mut(&parent_tx.id).ok_or_else(|| {
                     anyhow::anyhow!("No dispute found for transaction {:?}", parent_tx.id)
                 })?;
@@ -80,6 +94,8 @@ impl Engine {
                 let parent_tx = self.txs.get(&tx.id).ok_or_else(|| {
                     anyhow::anyhow!("Transaction {:?} not found for chargeback", tx.id)
                 })?;
+
+                Self::check_tx_ownership(&tx, parent_tx, "chargeback")?;
 
                 let issue = self.issues.get_mut(&parent_tx.id).ok_or_else(|| {
                     anyhow::anyhow!("No dispute found for transaction {:?}", parent_tx.id)
@@ -94,6 +110,35 @@ impl Engine {
         if !tx.is_issue() {
             self.txs.entry(tx.id).or_insert(tx);
         }
+
+        Ok(())
+    }
+
+    fn check_duplicate_tx_id(
+        txs: &HashMap<TransactionID, Transaction>,
+        tx: &Transaction,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !txs.contains_key(&tx.id),
+            "Duplicate transaction ID {:?} detected",
+            tx.id
+        );
+
+        Ok(())
+    }
+
+    fn check_tx_ownership(
+        tx: &Transaction,
+        parent_tx: &Transaction,
+        action: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            parent_tx.client == tx.client,
+            "Client {:?} cannot {action} transaction {:?} owned by client {:?}",
+            tx.client,
+            tx.id,
+            parent_tx.client
+        );
 
         Ok(())
     }
@@ -235,10 +280,13 @@ mod tests {
     #[test]
     fn withdrawal_from_empty_account_fails() {
         let mut engine = Engine::new();
-        // create client with zero balance via deposit of 0
-        engine.apply_tx(tx("deposit", 1, 1, Some("0.0"))).unwrap();
+        // create client with zero balance via deposit then full withdrawal
+        engine.apply_tx(tx("deposit", 1, 1, Some("1.0"))).unwrap();
+        engine
+            .apply_tx(tx("withdrawal", 1, 2, Some("1.0")))
+            .unwrap();
 
-        let result = engine.apply_tx(tx("withdrawal", 1, 2, Some("1.0")));
+        let result = engine.apply_tx(tx("withdrawal", 1, 3, Some("1.0")));
         assert!(result.is_err());
     }
 
@@ -606,20 +654,17 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_transaction_id_does_not_overwrite() {
+    fn duplicate_transaction_id_rejected() {
         let mut engine = Engine::new();
         engine.apply_tx(tx("deposit", 1, 1, Some("10.0"))).unwrap();
-        // second deposit with same tx id
-        engine.apply_tx(tx("deposit", 1, 1, Some("99.0"))).unwrap();
 
-        // client gets both deposits (balance increases) but tx store keeps original
-        let c = engine.client(1);
-        assert_eq!(c.available, dec(1090, 1)); // 10.0 + 99.0
+        // second deposit with same tx id should be rejected
+        let result = engine.apply_tx(tx("deposit", 1, 1, Some("99.0")));
+        assert!(result.is_err());
 
-        // dispute should use the original amount (10.0) since or_insert kept the first
-        engine.apply_tx(tx("dispute", 1, 1, None)).unwrap();
+        // balance unchanged — only the first deposit applied
         let c = engine.client(1);
-        assert_eq!(c.held, dec(100, 1)); // held 10.0, not 99.0
+        assert_eq!(c.available, dec(100, 1));
     }
 
     // --- precision ---
@@ -674,19 +719,100 @@ mod tests {
     }
 
     #[test]
-    fn dispute_on_withdrawal_transaction() {
+    fn dispute_on_withdrawal_fails() {
         let mut engine = Engine::new();
         engine.apply_tx(tx("deposit", 1, 1, Some("20.0"))).unwrap();
         engine
             .apply_tx(tx("withdrawal", 1, 2, Some("10.0")))
             .unwrap();
-        // dispute the withdrawal tx
-        engine.apply_tx(tx("dispute", 1, 2, None)).unwrap();
 
+        // dispute the withdrawal tx — should fail, only deposits can be disputed
+        let result = engine.apply_tx(tx("dispute", 1, 2, None));
+        assert!(result.is_err());
+
+        // balances unchanged
         let c = engine.client(1);
-        // available should decrease by withdrawal amount (10.0): 10.0 - 10.0 = 0.0
-        assert_eq!(c.available, Decimal::ZERO);
-        assert_eq!(c.held, dec(100, 1));
-        assert_eq!(c.total, dec(100, 1));
+        assert_eq!(c.available, dec(100, 1));
+        assert_eq!(c.held, Decimal::ZERO);
+    }
+
+    // --- cross-client dispute protection ---
+
+    #[test]
+    fn dispute_from_different_client_fails() {
+        let mut engine = Engine::new();
+        engine.apply_tx(tx("deposit", 1, 1, Some("10.0"))).unwrap();
+
+        // client 2 tries to dispute client 1's transaction
+        let result = engine.apply_tx(tx("dispute", 2, 1, None));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn resolve_from_different_client_fails() {
+        let mut engine = Engine::new();
+        engine.apply_tx(tx("deposit", 1, 1, Some("10.0"))).unwrap();
+        engine.apply_tx(tx("dispute", 1, 1, None)).unwrap();
+
+        // client 2 tries to resolve client 1's dispute
+        let result = engine.apply_tx(tx("resolve", 2, 1, None));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn chargeback_from_different_client_fails() {
+        let mut engine = Engine::new();
+        engine.apply_tx(tx("deposit", 1, 1, Some("10.0"))).unwrap();
+        engine.apply_tx(tx("dispute", 1, 1, None)).unwrap();
+
+        // client 2 tries to chargeback client 1's dispute
+        let result = engine.apply_tx(tx("chargeback", 2, 1, None));
+        assert!(result.is_err());
+    }
+
+    // --- re-dispute protection ---
+
+    #[test]
+    fn re_dispute_after_resolve_fails() {
+        let mut engine = Engine::new();
+        engine.apply_tx(tx("deposit", 1, 1, Some("10.0"))).unwrap();
+        engine.apply_tx(tx("dispute", 1, 1, None)).unwrap();
+        engine.apply_tx(tx("resolve", 1, 1, None)).unwrap();
+
+        // re-dispute the same transaction — issue still exists in Resolved state
+        let result = engine.apply_tx(tx("dispute", 1, 1, None));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn re_dispute_after_chargeback_fails() {
+        let mut engine = Engine::new();
+        engine.apply_tx(tx("deposit", 1, 1, Some("20.0"))).unwrap();
+        engine.apply_tx(tx("deposit", 1, 2, Some("20.0"))).unwrap();
+        engine.apply_tx(tx("dispute", 1, 1, None)).unwrap();
+        engine.apply_tx(tx("chargeback", 1, 1, None)).unwrap();
+
+        // re-dispute the same transaction — issue still exists in Chargedback state
+        let result = engine.apply_tx(tx("dispute", 1, 1, None));
+        assert!(result.is_err());
+    }
+
+    // --- duplicate withdrawal ID ---
+
+    #[test]
+    fn duplicate_withdrawal_id_rejected() {
+        let mut engine = Engine::new();
+        engine.apply_tx(tx("deposit", 1, 1, Some("20.0"))).unwrap();
+        engine
+            .apply_tx(tx("withdrawal", 1, 2, Some("5.0")))
+            .unwrap();
+
+        // second withdrawal with same tx id should be rejected
+        let result = engine.apply_tx(tx("withdrawal", 1, 2, Some("5.0")));
+        assert!(result.is_err());
+
+        // balance reflects only the first withdrawal
+        let c = engine.client(1);
+        assert_eq!(c.available, dec(150, 1)); // 20.0 - 5.0 = 15.0
     }
 }
