@@ -22,10 +22,11 @@ impl Engine {
     }
 
     pub fn run(&mut self, path: &str) -> anyhow::Result<()> {
-        for row in open_csv(path)? {
+        for (index, row) in open_csv(path)?.enumerate() {
             let tx = row?;
             if let Err(e) = self.apply_tx(tx) {
-                eprintln!("Error processing transaction: {:?}", e);
+                // NOTE: +2 equals to row counting starting at 1 and skipping the header row
+                eprintln!("{} -> Error processing transaction: {:?}", index + 2, e);
             }
         }
 
@@ -54,12 +55,13 @@ impl Engine {
                     anyhow::anyhow!("Transaction {:?} not found for resolve", tx.id)
                 })?;
 
-                if self.issues.insert(parent_tx.id, Issue::new()).is_some() {
+                if self.issues.contains_key(&parent_tx.id) {
                     anyhow::bail!("Transaction {:?} is already disputed", parent_tx.id)
                 }
 
                 let amount = parent_tx.amount()?;
                 client.dispute(amount)?;
+                self.issues.insert(parent_tx.id, Issue::new());
             }
             TxType::Resolve => {
                 let parent_tx = self.txs.get(&tx.id).ok_or_else(|| {
