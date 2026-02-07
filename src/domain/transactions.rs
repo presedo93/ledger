@@ -40,9 +40,16 @@ impl Transaction {
 
     pub fn amount(&self) -> anyhow::Result<Decimal> {
         if matches!(self.tp, TxType::Deposit | TxType::Withdrawal) {
-            self.amount.ok_or_else(|| {
+            let value = self.amount.ok_or_else(|| {
                 anyhow::anyhow!("Deposit and Withdrawal transactions must have an amount")
-            })
+            })?;
+
+            anyhow::ensure!(
+                value > Decimal::ZERO,
+                "Transaction amount must be positive, got {value}"
+            );
+
+            Ok(value)
         } else {
             anyhow::bail!("Dispute, Resolve, and Chargeback transactions must not have an amount")
         }
@@ -177,6 +184,27 @@ mod tests {
     fn chargeback_amount_fails() {
         let err = chargeback_tx().amount().unwrap_err();
         assert!(err.to_string().contains("must not have an amount"));
+    }
+
+    #[test]
+    fn deposit_negative_amount_fails() {
+        let tx = deposit_tx(Some(Decimal::new(-10, 0)));
+        let err = tx.amount().unwrap_err();
+        assert!(err.to_string().contains("must be positive"));
+    }
+
+    #[test]
+    fn withdrawal_negative_amount_fails() {
+        let tx = withdrawal_tx(Some(Decimal::new(-5, 0)));
+        let err = tx.amount().unwrap_err();
+        assert!(err.to_string().contains("must be positive"));
+    }
+
+    #[test]
+    fn deposit_zero_amount_fails() {
+        let tx = deposit_tx(Some(Decimal::ZERO));
+        let err = tx.amount().unwrap_err();
+        assert!(err.to_string().contains("must be positive"));
     }
 
     // --- deserialization ---
